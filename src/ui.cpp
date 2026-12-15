@@ -11,7 +11,7 @@ static const DWORD C_STRONG = 0x24FFFFFF, C_WELL = 0x0FFFFFFF, C_GLOW = 0xFF8FA2
 static const DWORD C_GLASS = 0xA31A1E27, C_CHROME = 0xC70E1116, C_WARN = 0xFFF0B26B, C_SURF = 0xFF1A1E27;
 static const DWORD C_SECOND = 0xB81A1E27, C_SWITCHOFF = 0x24EEF0F4, C_RING = 0x33000000;
 
-enum { K_NONE = 0, K_ENABLED, K_TILE, K_SAVE, K_FILTER, K_NOTE, K_KSL, K_BSL, K_AUTO, K_QUIT, K_RESET, K_GRIP };
+enum { K_NONE = 0, K_ENABLED, K_TILE, K_SAVE, K_FILTER, K_NOTE, K_KSL, K_BSL, K_AUTO, K_QUIT, K_RESET, K_GRIP, K_UNLOCK };
 
 #define WM_ENDEDIT (WM_APP + 2)
 #define WM_CHECKACTIVE (WM_APP + 3)
@@ -471,6 +471,14 @@ static void drawCard(Graphics& g, int mi, float y0)
     txt(g, L"Brightness", P.F.r13, C_SOFT, cx, by, 200, 17, StringAlignmentNear);
     wsprintfW(v, L"%d %%", st->brightness);
     txt(g, v, P.F.m13, C_INK, cx + cw - 120, by, 120, 17, StringAlignmentFar);
+    if (m.limited) {
+        bool pending = rangeUnlocked();
+        const wchar_t* lim = pending ? L"Restart Windows to unlock" : L"Windows limit \x00B7 Unlock";
+        float lw = tw(lim, P.F.r12);
+        float lx = cx + cw - tw(v, P.F.m13) - 14 - lw;
+        txt(g, lim, P.F.r12, (!pending && hov(K_UNLOCK, mi, 0)) ? C_INK : C_WARN, lx, by, lw + 10, 17, StringAlignmentNear);
+        if (!pending) addHit(lx, by - 4, lw, 25, K_UNLOCK, mi, 0);
+    }
     drawSlider(g, cx, by + 17 + 6, cw, (st->brightness - 10) / 90.0f, P.drag && P.dragSel.kind == K_BSL && P.dragSel.mon == mi, K_BSL, mi);
 }
 
@@ -703,6 +711,7 @@ static void fire(const Sel& s)
         break;
     case K_QUIT: PostMessageW(g_main, WM_CLOSE, 0, 0); break;
     case K_RESET: ctlResetAll(); break;
+    case K_UNLOCK: rangeUnlock(); break;
     case K_SAVE:
         P.save[s.mon] = !P.save[s.mon];
         panelRender();

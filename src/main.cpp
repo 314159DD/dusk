@@ -5,6 +5,18 @@
 static UINT g_taskbarMsg;
 static NOTIFYICONDATAW g_nid;
 static bool g_trayOn;
+static DWORD g_fastSince;
+static bool g_fast;
+
+// Windows drops every screen's ramp, sometimes several times, while a screen
+// is switched on or off or the PC wakes. For 3 s the ramps are checked every
+// frame so no screen shows at full brightness.
+static void keepFast(HWND h)
+{
+    g_fast = true;
+    g_fastSince = GetTickCount();
+    SetTimer(h, TIMER_KEEP, 16, NULL);
+}
 
 static void trayAdd()
 {
@@ -79,16 +91,26 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l)
         onHotkey((int)w);
         return 0;
     case WM_TIMER:
-        if (w == TIMER_KEEP) ctlRampsApply();
+        if (w == TIMER_KEEP) {
+            ctlRampsKeep();
+            if (g_fast && GetTickCount() - g_fastSince > 3000) {
+                g_fast = false;
+                SetTimer(h, TIMER_KEEP, KEEP_MS, NULL);
+            }
+        }
         else if (w == TIMER_SAVE) ctlFlush();
         return 0;
     case WM_DISPLAYCHANGE:
         monitorsRefresh();
         ctlApplyAll();
         uiRebuild();
+        keepFast(h);
         return 0;
     case WM_POWERBROADCAST:
-        if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) ctlApplyAll();
+        if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) {
+            ctlApplyAll();
+            keepFast(h);
+        }
         return TRUE;
     case WM_TRAY:
         if (LOWORD(l) == WM_LBUTTONUP) uiTogglePanel();
@@ -207,7 +229,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     hotkeysRegister(g_main);
     g_taskbarMsg = RegisterWindowMessageW(L"TaskbarCreated");
     trayAdd();
-    SetTimer(g_main, TIMER_KEEP, 3000, NULL);
+    SetTimer(g_main, TIMER_KEEP, KEEP_MS, NULL);
     if (!tray) uiShowPanel();
 
     MSG msg;

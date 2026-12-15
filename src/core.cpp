@@ -1,5 +1,7 @@
 #include <windows.h>
+#include <shellapi.h>
 #include <math.h>
+#include <string.h>
 #include <wchar.h>
 #include "dusk.h"
 
@@ -661,12 +663,37 @@ static void rampBuild(int mi)
     rampFill(g_mon[mi].ramp, c[0] * level, c[1] * level, c[2] * level);
 }
 
+// Windows refuses a ramp with any entry more than 128 steps below identity
+// unless GdiICMGammaRange is 256. A refused ramp is raised to that floor, so
+// the screen still follows the sliders as far as Windows allows.
 static void rampPush(int mi)
 {
-    HDC dc = CreateDCW(NULL, g_mon[mi].device, NULL, NULL);
+    Monitor& m = g_mon[mi];
+    HDC dc = CreateDCW(NULL, m.device, NULL, NULL);
     if (!dc) return;
-    SetDeviceGammaRamp(dc, g_mon[mi].ramp);
+    CopyMemory(m.sent, m.ramp, sizeof(m.sent));
+    m.limited = !SetDeviceGammaRamp(dc, m.sent);
+    if (m.limited) {
+        for (int i = 0; i < 768; i++) {
+            int lo = ((i & 255) - 128) * 257;
+            if (m.sent[i] < lo) m.sent[i] = (unsigned short)lo;
+        }
+        SetDeviceGammaRamp(dc, m.sent);
+    }
+    unsigned short back[768];
+    m.readable = GetDeviceGammaRamp(dc, back) && !memcmp(back, m.sent, sizeof(back));
     DeleteDC(dc);
+}
+
+static bool rampLost(int mi)
+{
+    Monitor& m = g_mon[mi];
+    HDC dc = CreateDCW(NULL, m.device, NULL, NULL);
+    if (!dc) return false;
+    unsigned short back[768];
+    bool lost = !GetDeviceGammaRamp(dc, back) || memcmp(back, m.sent, sizeof(back)) != 0;
+    DeleteDC(dc);
+    return lost;
 }
 
 static void queueSave()
@@ -674,9 +701,33 @@ static void queueSave()
     if (g_main) SetTimer(g_main, TIMER_SAVE, 600, NULL);
 }
 
+// Third field of \\?\DISPLAY#model#instance#{guid}: the port the screen hangs on.
+static const wchar_t* idInstance(const wchar_t* id, int* len)
+{
+    const wchar_t* a = wcschr(id, L'#');
+    const wchar_t* b = a ? wcschr(a + 1, L'#') : NULL;
+    const wchar_t* c = b ? wcschr(b + 1, L'#') : NULL;
+    if (!c) return NULL;
+    *len = (int)(c - b - 1);
+    return b + 1;
+}
+
+static const wchar_t kNoEdid[] = L"#Default_Monitor#";
+
 MonSetting* ctlGet(int mi)
 {
     const wchar_t* id = g_mon[mi].id;
+    // A screen whose EDID is briefly unreadable shows up as Default_Monitor on
+    // the same port. It keeps the settings of the screen known on that port.
+    int len = 0;
+    const wchar_t* inst = wcsstr(id, kNoEdid) ? idInstance(id, &len) : NULL;
+    if (inst) {
+        for (int i = 0; i < g_set.nmon; i++) {
+            int l = 0;
+            const wchar_t* o = idInstance(g_set.mon[i].id, &l);
+            if (o && l == len && !wcsncmp(o, inst, len) && !wcsstr(g_set.mon[i].id, kNoEdid)) return &g_set.mon[i];
+        }
+    }
     for (int i = 0; i < g_set.nmon; i++)
         if (lstrcmpW(g_set.mon[i].id, id) == 0) return &g_set.mon[i];
     if (g_set.nmon >= MAXSET) return &g_set.mon[MAXSET - 1];
@@ -698,9 +749,16 @@ void ctlApplyAll()
     for (int i = 0; i < g_nmon; i++) apply(i);
 }
 
-void ctlRampsApply()
+// Runs every KEEP_MS. Windows and drivers drop the ramp now and then (mode
+// change, secure desktop, fullscreen switch). A screen whose ramp reads back is
+// checked each tick and only rewritten once the ramp is gone, the rest are
+// rewritten every 3 s.
+void ctlRampsKeep()
 {
-    for (int i = 0; i < g_nmon; i++) rampPush(i);
+    static int tick;
+    bool slow = ++tick % (3000 / KEEP_MS) == 0;
+    for (int i = 0; i < g_nmon; i++)
+        if (g_mon[i].readable ? rampLost(i) : slow) rampPush(i);
 }
 
 void ctlRestoreAll()
@@ -918,6 +976,21 @@ void hotkeysRegister(HWND hwnd)
 void hotkeysUnregister(HWND hwnd)
 {
     for (int i = 0; i < g_set.nhk; i++) UnregisterHotKey(hwnd, i + 1);
+}
+
+static const wchar_t kIcmKey[] = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ICM";
+
+bool rangeUnlocked()
+{
+    DWORD v = 0, size = sizeof(v);
+    return RegGetValueW(HKEY_LOCAL_MACHINE, kIcmKey, L"GdiICMGammaRange", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, NULL, &v, &size) == ERROR_SUCCESS && v == 256;
+}
+
+void rangeUnlock()
+{
+    ShellExecuteW(NULL, L"runas", L"reg.exe",
+        L"add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ICM\" /v GdiICMGammaRange /t REG_DWORD /d 256 /f /reg:64",
+        NULL, SW_HIDE);
 }
 
 static const wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";

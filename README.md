@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/314159DD/dusk/releases/latest"><img src="https://img.shields.io/badge/release-v0.1.2-8FA2FF?style=flat-square" alt="Release"></a>
+  <a href="https://github.com/314159DD/dusk/releases/latest"><img src="https://img.shields.io/badge/release-v0.1.3-8FA2FF?style=flat-square" alt="Release"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-2B3A8C?style=flat-square" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/exe-225%20KB-2B3A8C?style=flat-square" alt="225 KB">
   <img src="https://img.shields.io/badge/idle%20RAM-2%20MB-2B3A8C?style=flat-square" alt="2 MB idle">
@@ -76,7 +76,8 @@ The result is `dist\Dusk.exe`.
 <summary><b>Good to know</b></summary>
 
 - Brightness is software dimming. It darkens the picture, not the backlight.
-- Very warm or very dim values need the registry value `GdiICMGammaRange` (DWORD 256) under `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ICM`, then a restart.
+- Windows only lets a screen go down to about half brightness per colour. Past that, Dusk goes as far as Windows allows and shows **Windows limit · Unlock** on the card. Unlock asks for admin once, sets the registry value `GdiICMGammaRange` (DWORD 256) under `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ICM`, and takes effect after a restart.
+- Dusk checks five times a second that its setting is still on the screen and puts it back if Windows or a driver dropped it.
 - Keys and step sizes live in `%APPDATA%\Dusk\settings.json`.
 </details>
 

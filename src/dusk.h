@@ -7,6 +7,7 @@
 #define NOVAL (-1000000)
 #define TIMER_KEEP 1
 #define TIMER_SAVE 2
+#define KEEP_MS 200
 #define WM_TRAY (WM_APP + 1)
 
 struct Preset { int kelvin; int brightness; };
@@ -37,7 +38,8 @@ struct Monitor {
     wchar_t name[64];
     RECT bounds, work;
     bool primary;
-    unsigned short ramp[768];
+    bool limited, readable;
+    unsigned short ramp[768], sent[768];
 };
 
 extern Settings g_set;
@@ -57,7 +59,7 @@ MonSetting* ctlGet(int mi);
 void ctlSet(int mi, int kelvin, int brightness);
 void ctlSetEnabled(bool on);
 void ctlApplyAll();
-void ctlRampsApply();
+void ctlRampsKeep();
 void ctlRestoreAll();
 void ctlResetAll();
 void ctlApplyPreset(int mi, int index);
@@ -73,6 +75,9 @@ void ctlFlush();
 
 void hotkeysRegister(HWND hwnd);
 void hotkeysUnregister(HWND hwnd);
+
+bool rangeUnlocked();
+void rangeUnlock();
 
 bool autostartGet();
 void autostartSet(bool on);
