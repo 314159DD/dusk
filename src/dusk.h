@@ -18,6 +18,10 @@ struct MonSetting {
     wchar_t note[128];
     int np;
     Preset presets[8];
+    bool sched;
+    int times[6];              // start and end of each preset, -1 is empty
+    int schedKey;              // scheduled stretch in effect, 0 outside of one
+    int ownKelvin, ownBrightness;  // values to return to when it ends
 };
 
 struct HotkeyDef { wchar_t action[32]; wchar_t keys[64]; };
@@ -70,6 +74,15 @@ bool ctlPresetActive(int mi, int index);
 bool ctlFilterActive(int mi);
 void ctlToggleFilter(int mi);
 void ctlSaveFilter(int mi);
+int scheduleNow();
+int scheduleDue(const MonSetting* m, int now, int* key);
+int scheduleUntil(const MonSetting* m, int now);
+bool timeParse(const wchar_t* text, int* out);
+void timeText(int t, wchar_t* out);
+void ctlScheduleTick();
+void ctlToggleSchedule(int mi);
+void ctlSetTime(int mi, int index, int t);
+void ctlCopySchedule(int mi);
 int ctlMonitorUnderCursor();
 void ctlFlush();
 

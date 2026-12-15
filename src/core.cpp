@@ -42,6 +42,7 @@ static void monDefaults(MonSetting* m)
     m->filterKelvin = 3400;
     m->filterReturn = 6500;
     m->order = -1;
+    for (int i = 0; i < 6; i++) m->times[i] = -1;
 }
 
 static void monNormalize(MonSetting* m)
@@ -243,6 +244,27 @@ static void monField(JP& j, const wchar_t* key, void* ctx)
     else if (lstrcmpW(key, L"FilterReturnKelvin") == 0) getInt(j, &m->filterReturn);
     else if (lstrcmpW(key, L"Order") == 0) getInt(j, &m->order);
     else if (lstrcmpW(key, L"Note") == 0) getStr(j, m->note, 128);
+    else if (lstrcmpW(key, L"Schedule") == 0) getBool(j, &m->sched);
+    else if (lstrcmpW(key, L"ScheduleActive") == 0) getInt(j, &m->schedKey);
+    else if (lstrcmpW(key, L"OwnKelvin") == 0) getInt(j, &m->ownKelvin);
+    else if (lstrcmpW(key, L"OwnBrightness") == 0) getInt(j, &m->ownBrightness);
+    else if (lstrcmpW(key, L"ScheduleStartEnd") == 0) {
+        ws(j);
+        if (*j.p != '[') { jskip(j); return; }
+        j.p++;
+        ws(j);
+        if (*j.p == ']') { j.p++; return; }
+        for (int i = 0;; i++) {
+            wchar_t t[16];
+            if (!jstr(j, t, 16)) return;
+            if (i < 6) timeParse(t, &m->times[i]);
+            ws(j);
+            if (*j.p == ',') { j.p++; continue; }
+            if (*j.p == ']') { j.p++; return; }
+            j.ok = false;
+            return;
+        }
+    }
     else if (lstrcmpW(key, L"Presets") == 0) {
         ws(j);
         if (*j.p != '[') { jskip(j); return; }
@@ -459,6 +481,19 @@ void settingsSave()
             wput(w, "\"Note\": ");
             wstr(w, m.note);
             wput(w, ",\n");
+            windent(w, 3);
+            wput(w, m.sched ? "\"Schedule\": true,\n" : "\"Schedule\": false,\n");
+            windent(w, 3);
+            wput(w, "\"ScheduleStartEnd\": [");
+            for (int t = 0; t < 6; t++) {
+                wchar_t b[8];
+                timeText(m.times[t], b);
+                wstr(w, b);
+                wput(w, t < 5 ? ", " : "],\n");
+            }
+            wkeyint(w, 3, "ScheduleActive", m.schedKey, false);
+            wkeyint(w, 3, "OwnKelvin", m.ownKelvin, false);
+            wkeyint(w, 3, "OwnBrightness", m.ownBrightness, false);
             windent(w, 3);
             if (m.np == 0) wput(w, "\"Presets\": []\n");
             else {
@@ -744,9 +779,143 @@ static void apply(int mi)
     rampPush(mi);
 }
 
+// Local time in minutes since 1601, so a start time belongs to one day.
+int scheduleNow()
+{
+    SYSTEMTIME st;
+    FILETIME ft;
+    GetLocalTime(&st);
+    SystemTimeToFileTime(&st, &ft);
+    ULONGLONG v = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    return (int)(v / 600000000ULL);
+}
+
+// The preset whose time frame covers now, or -1. Where frames overlap the one
+// that started last wins. *key tells this stretch apart from every other one.
+int scheduleDue(const MonSetting* m, int now, int* key)
+{
+    int best = -1, at = 0;
+    for (int i = 0; i < 3; i++) {
+        int from = m->times[i * 2], to = m->times[i * 2 + 1];
+        if (from < 0 || to < 0) continue;
+        int a = now - now % 1440 + from;
+        if (a > now) a -= 1440;
+        int len = (to - from + 1440) % 1440;
+        if (len && now - a >= len) continue;
+        if (best < 0 || a > at) { best = i; at = a; }
+    }
+    *key = best < 0 ? 0 : at * 4 + best;
+    return best;
+}
+
+// Minute of the day another preset or none takes over, -1 if that never happens.
+int scheduleUntil(const MonSetting* m, int now)
+{
+    int key, due = scheduleDue(m, now, &key);
+    for (int t = now + 1; t < now + 1440; t++)
+        if (scheduleDue(m, t, &key) != due) return t % 1440;
+    return -1;
+}
+
+// Accepts 7, 19, 730, 1930, 7:30 and 19.30. Empty text means no time.
+bool timeParse(const wchar_t* text, int* out)
+{
+    int part[2] = { 0, 0 }, digits[2] = { 0, 0 }, n = 0;
+    for (const wchar_t* p = text; *p; p++) {
+        if (*p == ' ') continue;
+        if ((*p == ':' || *p == '.') && n == 0 && digits[0]) { n = 1; continue; }
+        if (*p < '0' || *p > '9' || ++digits[n] > 4) return false;
+        part[n] = part[n] * 10 + (*p - '0');
+    }
+    if (!digits[0]) { *out = -1; return true; }
+    if (n == 0 && digits[0] > 2) { part[1] = part[0] % 100; part[0] /= 100; }
+    else if (n == 1 && digits[1] != 2) return false;
+    if (part[0] > 23 || part[1] > 59) return false;
+    *out = part[0] * 60 + part[1];
+    return true;
+}
+
+void timeText(int t, wchar_t* out)
+{
+    if (t < 0) out[0] = 0;
+    else wsprintfW(out, L"%02d:%02d", t / 60, t % 60);
+}
+
+// Acts once when a time frame starts or ends: the preset comes on at the start,
+// the screen's own values come back at the end. Anything set by hand in between
+// stays until then.
+static bool scheduleStep(int mi)
+{
+    MonSetting* s = ctlGet(mi);
+    int key = 0;
+    int due = s->sched ? scheduleDue(s, scheduleNow(), &key) : -1;
+    if (key == s->schedKey) return false;
+    if (!s->schedKey) {
+        s->ownKelvin = s->kelvin;
+        s->ownBrightness = s->brightness;
+    }
+    s->schedKey = key;
+    s->kelvin = clampi(due < 0 ? s->ownKelvin : s->presets[due].kelvin, 1200, 9000);
+    s->brightness = clampi(due < 0 ? s->ownBrightness : s->presets[due].brightness, 10, 100);
+    return true;
+}
+
+// Switching off mid-frame brings the own values back, unless the screen was
+// changed by hand since.
+static void scheduleSwitch(int mi, bool on)
+{
+    MonSetting* s = ctlGet(mi);
+    s->sched = on;
+    if (on || !s->schedKey || ctlPresetActive(mi, s->schedKey % 4)) return;
+    s->ownKelvin = s->kelvin;
+    s->ownBrightness = s->brightness;
+}
+
+void ctlScheduleTick()
+{
+    for (int i = 0; i < g_nmon; i++) {
+        if (!scheduleStep(i)) continue;
+        apply(i);
+        queueSave();
+        uiChanged();
+    }
+}
+
+void ctlToggleSchedule(int mi)
+{
+    scheduleSwitch(mi, !ctlGet(mi)->sched);
+    ctlScheduleTick();
+    queueSave();
+    uiChanged();
+}
+
+void ctlSetTime(int mi, int index, int t)
+{
+    ctlGet(mi)->times[index] = t;
+    ctlScheduleTick();
+    queueSave();
+    uiChanged();
+}
+
+void ctlCopySchedule(int mi)
+{
+    MonSetting* s = ctlGet(mi);
+    for (int i = 0; i < g_nmon; i++) {
+        if (i == mi) continue;
+        scheduleSwitch(i, s->sched);
+        CopyMemory(ctlGet(i)->times, s->times, sizeof(s->times));
+    }
+    ctlScheduleTick();
+    queueSave();
+    uiChanged();
+}
+
 void ctlApplyAll()
 {
-    for (int i = 0; i < g_nmon; i++) apply(i);
+    for (int i = 0; i < g_nmon; i++) {
+        if (scheduleStep(i)) queueSave();
+        apply(i);
+    }
 }
 
 // Runs every KEEP_MS. Windows and drivers drop the ramp now and then (mode

@@ -1,6 +1,6 @@
 # Dusk brand notes
 
-Dusk is a Windows tray app for colour temperature and brightness per monitor. It has no schedule and no network. A value stays where you set it. The look is calm and precise: dark glass over a softly lit stage.
+Dusk is a Windows tray app for colour temperature and brightness per monitor. It has no network. A value stays where you set it, unless you switch on the optional schedule. The look is calm and precise: dark glass over a softly lit stage.
 
 ## The mark
 

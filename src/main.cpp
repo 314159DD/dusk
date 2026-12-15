@@ -93,6 +93,7 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_TIMER:
         if (w == TIMER_KEEP) {
             ctlRampsKeep();
+            ctlScheduleTick();
             if (g_fast && GetTickCount() - g_fastSince > 3000) {
                 g_fast = false;
                 SetTimer(h, TIMER_KEEP, KEEP_MS, NULL);

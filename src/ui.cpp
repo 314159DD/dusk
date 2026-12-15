@@ -11,10 +11,14 @@ static const DWORD C_STRONG = 0x24FFFFFF, C_WELL = 0x0FFFFFFF, C_GLOW = 0xFF8FA2
 static const DWORD C_GLASS = 0xA31A1E27, C_CHROME = 0xC70E1116, C_WARN = 0xFFF0B26B, C_SURF = 0xFF1A1E27;
 static const DWORD C_SECOND = 0xB81A1E27, C_SWITCHOFF = 0x24EEF0F4, C_RING = 0x33000000;
 
-enum { K_NONE = 0, K_ENABLED, K_TILE, K_SAVE, K_FILTER, K_NOTE, K_KSL, K_BSL, K_AUTO, K_QUIT, K_RESET, K_GRIP, K_UNLOCK };
+enum { K_NONE = 0, K_ENABLED, K_TILE, K_SAVE, K_FILTER, K_NOTE, K_KSL, K_BSL, K_AUTO, K_QUIT, K_RESET, K_GRIP, K_UNLOCK, K_CLOCK, K_SCHED, K_TIME, K_COPY, K_PICK };
 
 #define WM_ENDEDIT (WM_APP + 2)
 #define WM_CHECKACTIVE (WM_APP + 3)
+#define WM_NEXTTIME (WM_APP + 4)
+#define PICK_STEP 30
+#define PICK_N (1440 / PICK_STEP)
+#define FOLD_MS 220
 
 struct Sel { int kind, mon, idx; };
 struct Hit { float x, y, w, h; Sel s; };
@@ -147,6 +151,14 @@ static void surfFree(Surf& s)
     ZeroMemory(&s, sizeof(s));
 }
 
+// Opacity for everything drawn through the helpers below.
+static float gAlpha = 1.0f;
+
+static Color col(DWORD c)
+{
+    return Color(((DWORD)((c >> 24) * gAlpha + 0.5f) << 24) | (c & 0xFFFFFF));
+}
+
 static void rrPath(GraphicsPath& p, float x, float y, float w, float h, float r)
 {
     float d = r * 2;
@@ -163,7 +175,7 @@ static void fillRR(Graphics& g, DWORD c, float x, float y, float w, float h, flo
 {
     GraphicsPath p;
     rrPath(p, x, y, w, h, r);
-    SolidBrush b((Color)c);
+    SolidBrush b(col(c));
     g.FillPath(&b, &p);
 }
 
@@ -171,7 +183,7 @@ static void strokeRR(Graphics& g, DWORD c, float x, float y, float w, float h, f
 {
     GraphicsPath p;
     rrPath(p, x + 0.5f, y + 0.5f, w - 1, h - 1, r - 0.5f);
-    Pen pen((Color)c, 1.0f);
+    Pen pen(col(c), 1.0f);
     g.DrawPath(&pen, &p);
 }
 
@@ -215,14 +227,20 @@ static void txt(Graphics& g, const wchar_t* t, Font* f, DWORD c, float x, float 
     sf.SetAlignment(al);
     sf.SetLineAlignment(StringAlignmentCenter);
     if (trim) { sf.SetTrimming(StringTrimmingEllipsisCharacter); sf.SetFormatFlags(StringFormatFlagsNoWrap); }
-    SolidBrush b((Color)c);
+    SolidBrush b(col(c));
     g.DrawString(t, -1, f, RectF(x, y, w, h), &sf, &b);
 }
+
+struct CardState {
+    bool save, open;
+    float fold, from;
+    DWORD start;
+};
 
 static struct PanelState {
     HWND hwnd, edit;
     WNDPROC oldEdit;
-    int editMon;
+    int editMon, editIdx;
     float s;
     int W, H;
     float logH;
@@ -233,7 +251,13 @@ static struct PanelState {
     int nhint;
     wchar_t warn[6][160];
     int nwarn;
-    bool save[MAXMON];
+    CardState card[MAXMON];
+    int copied, wheel;
+    // Time wheel under the edited field. pickTo is the centred entry, counted on
+    // past midnight so it can turn endlessly, pickPos follows it.
+    int pickTo;
+    float pickPos;
+    DWORD pickStart;
     Sel hover, press;
     bool drag;
     Sel dragSel;
@@ -347,12 +371,12 @@ static void drawBody(Graphics& g)
     edgeRR(g, bx, by, bw, bh, 28);
 }
 
-static void drawSwitch(Graphics& g, float x, float y, bool on, int kind)
+static void drawSwitch(Graphics& g, float x, float y, bool on, int kind, int mon = 0)
 {
     fillRR(g, on ? C_BRAND : C_SWITCHOFF, x, y, 46, 28, 14);
-    SolidBrush w(Color(255, 255, 255, 255));
+    SolidBrush w(col(0xFFFFFFFF));
     g.FillEllipse(&w, x + 3 + (on ? 18.0f : 0.0f), y + 3, 22.0f, 22.0f);
-    addHit(x, y, 46, 28, kind, 0, 0);
+    addHit(x, y, 46, 28, kind, mon, 0);
 }
 
 static void drawTile(Graphics& g, float x, float y, float w, float h, const wchar_t* label, Font* f, bool active, bool armed, bool hover, int kind, int mon, int idx)
@@ -375,11 +399,94 @@ static void drawSlider(Graphics& g, float x, float y, float w, float frac, bool 
     float tx = x + 11 + frac * (w - 22);
     fillRR(g, C_GLOW, x, y + 8, tx - x, 6, 3);
     float r = dragging ? 11.0f * 0.92f : 11.0f;
-    SolidBrush wb(Color(255, 255, 255, 255));
+    SolidBrush wb(col(0xFFFFFFFF));
     g.FillEllipse(&wb, tx - r, y + 11 - r, r * 2, r * 2);
-    Pen pen(Color(C_RING), 1.0f);
+    Pen pen(col(C_RING), 1.0f);
     g.DrawEllipse(&pen, tx - r + 0.5f, y + 11 - r + 0.5f, r * 2 - 1, r * 2 - 1);
     addHit(x, y, w, 22, kind, mon, 0);
+}
+
+static void drawSliders(Graphics& g, int mi, float ly)
+{
+    const float cx = 61, cw = 302;
+    MonSetting* st = ctlGet(mi);
+    Monitor& m = g_mon[mi];
+    wchar_t v[32];
+    txt(g, L"Temperature", P.F.r13, C_SOFT, cx, ly, 200, 17, StringAlignmentNear);
+    wsprintfW(v, L"%d K", st->kelvin);
+    txt(g, v, P.F.m13, C_INK, cx + cw - 120, ly, 120, 17, StringAlignmentFar);
+    drawSlider(g, cx, ly + 17 + 6, cw, (st->kelvin - 1200) / 7800.0f, P.drag && P.dragSel.kind == K_KSL && P.dragSel.mon == mi, K_KSL, mi);
+
+    float by = ly + 17 + 6 + 22 + 14;
+    txt(g, L"Brightness", P.F.r13, C_SOFT, cx, by, 200, 17, StringAlignmentNear);
+    wsprintfW(v, L"%d %%", st->brightness);
+    txt(g, v, P.F.m13, C_INK, cx + cw - 120, by, 120, 17, StringAlignmentFar);
+    if (m.limited) {
+        bool pending = rangeUnlocked();
+        const wchar_t* lim = pending ? L"Restart Windows to unlock" : L"Windows limit \x00B7 Unlock";
+        float lw = tw(lim, P.F.r12);
+        float lx = cx + cw - tw(v, P.F.m13) - 14 - lw;
+        txt(g, lim, P.F.r12, (!pending && hov(K_UNLOCK, mi, 0)) ? C_INK : C_WARN, lx, by, lw + 10, 17, StringAlignmentNear);
+        if (!pending) addHit(lx, by - 4, lw, 25, K_UNLOCK, mi, 0);
+    }
+    drawSlider(g, cx, by + 17 + 6, cw, (st->brightness - 10) / 90.0f, P.drag && P.dragSel.kind == K_BSL && P.dragSel.mon == mi, K_BSL, mi);
+}
+
+static void drawSchedule(Graphics& g, int mi, float ly, float alpha)
+{
+    const float cx = 61, cw = 302, fw = 60;
+    MonSetting* st = ctlGet(mi);
+    int key, now = scheduleNow();
+    int due = st->sched ? scheduleDue(st, now, &key) : -1;
+    int set = 0, half = 0;
+    wchar_t v[64], t[8];
+    for (int i = 0; i < 3; i++) {
+        float y = ly + i * 28.0f;
+        gAlpha = st->sched ? alpha : 0.6f * alpha;
+        if (i == due) fillRR(g, 0x1F8FA2FF, cx, y, cw, 27, 8);
+        DWORD fg = i == due ? C_INK : C_SOFT;
+        wsprintfW(v, L"%d", i + 1);
+        txt(g, v, P.F.m12, fg, cx + 6, y, 20, 27, StringAlignmentNear);
+        wsprintfW(v, L"%d K %d %%", st->presets[i].kelvin, st->presets[i].brightness);
+        txt(g, v, P.F.m12, fg, cx + 26, y, 130, 27, StringAlignmentNear);
+        txt(g, L"to", P.F.r12, C_MUTED, cx + 218, y, 18, 27, StringAlignmentCenter);
+        int filled = 0;
+        for (int e = i * 2; e < i * 2 + 2; e++) {
+            float fx = cx + (e % 2 ? 236 : 158);
+            bool has = st->times[e] >= 0, editing = P.edit && P.editMon == mi && P.editIdx == e;
+            fillRR(g, hov(K_TIME, mi, e) ? C_STRONG : C_WELL, fx, y + 2, fw, 23, 8);
+            if (editing) strokeRR(g, C_GLOW, fx, y + 2, fw, 23, 8);
+            timeText(st->times[e], t);
+            if (!editing) txt(g, has ? t : L"--:--", P.F.m12, has ? C_INK : C_MUTED, fx, y, fw, 27, StringAlignmentCenter);
+            addHit(fx, y, fw, 27, K_TIME, mi, e);
+            filled += has;
+        }
+        set += filled == 2;
+        half += filled == 1;
+    }
+    gAlpha = alpha;
+    if (half) lstrcpyW(v, L"Set both a start and an end");
+    else if (!set) lstrcpyW(v, L"Click a time to set it");
+    else if (!st->sched) lstrcpyW(v, L"Schedule is off");
+    else {
+        if (due < 0) lstrcpyW(v, L"Your own setting");
+        else if (ctlPresetActive(mi, due)) wsprintfW(v, L"Profile %d", due + 1);
+        else lstrcpyW(v, L"Set by hand");
+        int until = scheduleUntil(st, now);
+        if (until >= 0) {
+            timeText(until, t);
+            lstrcatW(v, L" until ");
+            lstrcatW(v, t);
+        }
+    }
+    txt(g, v, P.F.r12, C_MUTED, cx + 6, ly + 87, 220, 18, StringAlignmentNear);
+    if (g_nmon > 1) {
+        const wchar_t* lab = P.copied == mi ? L"Copied" : L"Copy to all";
+        float w = tw(lab, P.F.r12);
+        txt(g, lab, P.F.r12, hov(K_COPY, mi, 0) ? C_INK : C_SOFT, cx + cw - 6 - w, ly + 87, w + 10, 18, StringAlignmentNear);
+        addHit(cx + cw - 12 - w, ly + 85, w + 12, 22, K_COPY, mi, 0);
+    }
+    gAlpha = 1.0f;
 }
 
 static void drawCard(Graphics& g, int mi, float y0)
@@ -392,6 +499,11 @@ static void drawCard(Graphics& g, int mi, float y0)
 
     MonSetting* st = ctlGet(mi);
     Monitor& m = g_mon[mi];
+    const bool open = P.card[mi].open;
+    const float fold = P.card[mi].fold;
+    // The old view clears before the new one shows, so they never overlap.
+    const float out = fold < 0.4f ? 1.0f - fold / 0.4f : 0.0f;
+    const float in = fold > 0.4f ? (fold - 0.4f) / 0.6f : 0.0f;
     float ry = y0 + 25;
 
     txt(g, m.name, P.F.n14, C_INK, cx, ry, 200, 19, StringAlignmentNear);
@@ -411,7 +523,7 @@ static void drawCard(Graphics& g, int mi, float y0)
     float nx = cx + nameW + 10;
     float nw = cx + cw - detW - 10 - nx;
     if (nw < 0) nw = 0;
-    bool editing = P.edit && P.editMon == mi;
+    bool editing = P.edit && P.editMon == mi && P.editIdx < 0;
     if (!editing) {
         bool has = st->note[0] != 0;
         txt(g, has ? st->note : L"Add note", P.F.m12, has ? C_MUTED : 0x738E95A3, nx, ry, nw, 19, StringAlignmentNear, true);
@@ -424,13 +536,13 @@ static void drawCard(Graphics& g, int mi, float y0)
     float ty = ry + 19 + 14;
     for (int i = 0; i < 3; i++) {
         wchar_t lab[4] = { (wchar_t)('1' + i), 0 };
-        drawTile(g, cx + i * 34.0f, ty, 28, 28, lab, P.F.m12, ctlPresetActive(mi, i), P.save[mi], hov(K_TILE, mi, i), K_TILE, mi, i);
+        drawTile(g, cx + i * 34.0f, ty, 28, 28, lab, P.F.m12, ctlPresetActive(mi, i), P.card[mi].save, hov(K_TILE, mi, i), K_TILE, mi, i);
     }
     {
         float sx = cx + 3 * 34.0f;
         bool hv = hov(K_SAVE, mi, 0);
         if (hv) fillRR(g, C_WELL, sx, ty, 32, 28, 14);
-        DWORD fg = P.save[mi] ? C_GLOW : (hv ? C_INK : C_SOFT);
+        DWORD fg = P.card[mi].save ? C_GLOW : (hv ? C_INK : C_SOFT);
         Pen pen((Color)fg, 1.5f);
         pen.SetLineJoin(LineJoinRound);
         pen.SetStartCap(LineCapRound);
@@ -455,31 +567,53 @@ static void drawCard(Graphics& g, int mi, float y0)
         addHit(sx, ty, 32, 28, K_SAVE, mi, 0);
     }
     {
+        float sx = cx + 3 * 34.0f + 38;
+        bool hv = hov(K_CLOCK, mi, 0);
+        if (hv || open) fillRR(g, C_WELL, sx, ty, 32, 28, 14);
+        Pen pen((Color)(st->sched ? C_GLOW : (hv ? C_INK : C_SOFT)), 1.5f);
+        pen.SetLineJoin(LineJoinRound);
+        pen.SetStartCap(LineCapRound);
+        pen.SetEndCap(LineCapRound);
+        float ox = sx + 16, oy = ty + 14;
+        g.DrawEllipse(&pen, ox - 5.8f, oy - 5.8f, 11.6f, 11.6f);
+        PointF hands[3] = { PointF(ox, oy - 3.2f), PointF(ox, oy), PointF(ox + 2.2f, oy + 1.4f) };
+        g.DrawLines(&pen, hands, 3);
+        addHit(sx, ty, 32, 28, K_CLOCK, mi, 0);
+    }
+    int tools = nhits;
+    if (in > 0.0f) {
+        gAlpha = in;
+        float lw = tw(L"Schedule", P.F.r12);
+        txt(g, L"Schedule", P.F.r12, C_SOFT, cx + cw - 54 - lw, ty, lw + 10, 28, StringAlignmentNear);
+        drawSwitch(g, cx + cw - 46, ty, st->sched, K_SCHED, mi);
+        gAlpha = 1.0f;
+        if (!open) nhits = tools;
+    }
+    tools = nhits;
+    if (out > 0.0f) {
+        gAlpha = out;
         const wchar_t* lab = L"Blue light filter";
         float fw = tw(lab, P.F.r12) + 26;
-        drawTile(g, cx + cw - fw, ty, fw, 28, lab, P.F.r12, ctlFilterActive(mi), P.save[mi], hov(K_FILTER, mi, 0), K_FILTER, mi, 0);
+        drawTile(g, cx + cw - fw, ty, fw, 28, lab, P.F.r12, ctlFilterActive(mi), P.card[mi].save, hov(K_FILTER, mi, 0), K_FILTER, mi, 0);
+        gAlpha = 1.0f;
+        if (open) nhits = tools;
     }
 
     float ly = ty + 28 + 18;
-    wchar_t v[32];
-    txt(g, L"Temperature", P.F.r13, C_SOFT, cx, ly, 200, 17, StringAlignmentNear);
-    wsprintfW(v, L"%d K", st->kelvin);
-    txt(g, v, P.F.m13, C_INK, cx + cw - 120, ly, 120, 17, StringAlignmentFar);
-    drawSlider(g, cx, ly + 17 + 6, cw, (st->kelvin - 1200) / 7800.0f, P.drag && P.dragSel.kind == K_KSL && P.dragSel.mon == mi, K_KSL, mi);
-
-    float by = ly + 17 + 6 + 22 + 14;
-    txt(g, L"Brightness", P.F.r13, C_SOFT, cx, by, 200, 17, StringAlignmentNear);
-    wsprintfW(v, L"%d %%", st->brightness);
-    txt(g, v, P.F.m13, C_INK, cx + cw - 120, by, 120, 17, StringAlignmentFar);
-    if (m.limited) {
-        bool pending = rangeUnlocked();
-        const wchar_t* lim = pending ? L"Restart Windows to unlock" : L"Windows limit \x00B7 Unlock";
-        float lw = tw(lim, P.F.r12);
-        float lx = cx + cw - tw(v, P.F.m13) - 14 - lw;
-        txt(g, lim, P.F.r12, (!pending && hov(K_UNLOCK, mi, 0)) ? C_INK : C_WARN, lx, by, lw + 10, 17, StringAlignmentNear);
-        if (!pending) addHit(lx, by - 4, lw, 25, K_UNLOCK, mi, 0);
+    int keep = nhits;
+    if (out > 0.0f) {
+        gAlpha = out;
+        drawSliders(g, mi, ly + 16.0f * fold);
+        gAlpha = 1.0f;
+        if (open) nhits = keep;
     }
-    drawSlider(g, cx, by + 17 + 6, cw, (st->brightness - 10) / 90.0f, P.drag && P.dragSel.kind == K_BSL && P.dragSel.mon == mi, K_BSL, mi);
+    keep = nhits;
+    if (in > 0.0f) {
+        g.SetClip(RectF(cx - 2, ly - 2, cw + 4, 110.0f * fold));
+        drawSchedule(g, mi, ly, in);
+        g.ResetClip();
+        if (!open) nhits = keep;
+    }
 }
 
 static void drawCapsule(Graphics& g, float x, float y, float w, float h, const wchar_t* label, bool secondary, bool hover, int kind)
@@ -501,6 +635,49 @@ static int moveTarget()
     if (P.moveMon * 245.0f + P.moveDy + 122.5f < 0) to = 0;
     if (to > g_nmon - 1) to = g_nmon - 1;
     return to;
+}
+
+static int editedTime()
+{
+    wchar_t s[16];
+    int t;
+    GetWindowTextW(P.edit, s, 16);
+    return timeParse(s, &t) ? t : -1;
+}
+
+static void drawPicker(Graphics& g)
+{
+    const Hit* f = NULL;
+    for (int i = 0; i < nhits; i++)
+        if (hits[i].s.kind == K_TIME && hits[i].s.mon == P.editMon && hits[i].s.idx == P.editIdx) f = &hits[i];
+    if (!f) return;
+    const float w = 84, row = 27, h = row * 5 + 12;
+    float a = P.anim ? (GetTickCount() - P.pickStart) / 150.0f : 1.0f;
+    if (a > 1.0f) a = 1.0f;
+    float x = f->x + f->w / 2 - w / 2, y = f->y + f->h + 2;
+    if (y + h > P.logH - 20) y = f->y - h - 2;
+    y -= 6.0f * (1.0f - a);
+    gAlpha = a;
+    for (int d = 12; d > 0; d -= 3) fillRR(g, 0x1C000000, x - d, y + 6 - d, w + 2 * d, h + 2 * d, 16.0f + d);
+    fillRR(g, C_SURF, x, y, w, h, 16);
+    edgeRR(g, x, y, w, h, 16);
+    g.SetClip(RectF(x, y + 5, w, h - 10));
+    int now = editedTime(), mid = (int)floorf(P.pickPos + 0.5f);
+    for (int i = mid - 3; i <= mid + 3; i++) {
+        float off = i - P.pickPos, dist = off < 0 ? -off : off;
+        float ry = y + 6 + row * 2 + off * row;
+        int t = ((i % PICK_N + PICK_N) % PICK_N) * PICK_STEP;
+        bool on = t == now, hv = hov(K_PICK, 0, t);
+        if (on || hv) fillRR(g, on ? C_BRAND : C_STRONG, x + 6, ry + 1, w - 12, row - 2, 10);
+        gAlpha = a * (on || hv || dist < 0.5f ? 1.0f : 1.0f - 0.25f * dist);
+        wchar_t v[8];
+        timeText(t, v);
+        txt(g, v, P.F.m12, on || hv ? C_INK : C_SOFT, x, ry, w, row, StringAlignmentCenter);
+        gAlpha = a;
+        if (dist <= 2.4f) addHit(x, ry, w, row, K_PICK, 0, t);
+    }
+    g.ResetClip();
+    gAlpha = 1.0f;
 }
 
 static void panelRender()
@@ -554,6 +731,7 @@ static void panelRender()
     float qw = tw(L"Quit", P.F.r13) + 28;
     drawCapsule(g, 388 - rw, y, rw, 32, L"Reset", true, hov(K_RESET, 0, 0), K_RESET);
     drawCapsule(g, 388 - rw - 6 - qw, y, qw, 32, L"Quit", false, hov(K_QUIT, 0, 0), K_QUIT);
+    if (P.edit && P.editIdx >= 0) drawPicker(g);
 }
 
 static void panelFree()
@@ -570,7 +748,8 @@ static bool panelAlloc(float s)
 {
     if (P.sf.dc || P.F.sans) panelFree();
     P.s = s;
-    ZeroMemory(P.save, sizeof(P.save));
+    ZeroMemory(P.card, sizeof(P.card));
+    P.copied = -1;
     P.hover.kind = P.press.kind = P.dragSel.kind = K_NONE;
     P.drag = false;
     P.move = false;
@@ -607,7 +786,7 @@ static void panelPresent(int alpha, int dy)
 
 static int hitAt(float lx, float ly)
 {
-    for (int i = 0; i < nhits; i++) {
+    for (int i = nhits - 1; i >= 0; i--) {  // last drawn lies on top
         const Hit& h = hits[i];
         if (lx >= h.x && lx < h.x + h.w && ly >= h.y && ly < h.y + h.h) return i;
     }
@@ -638,28 +817,66 @@ static void endEdit(bool commit, bool refocus)
     wchar_t t[128];
     GetWindowTextW(P.edit, t, 128);
     HWND e = P.edit;
-    int mon = P.editMon;
+    int mon = P.editMon, idx = P.editIdx, time;
     P.edit = NULL;
+    if (P.hwnd) KillTimer(P.hwnd, 4);
     DestroyWindow(e);
-    if (commit && mon < g_nmon) ctlSetNote(mon, t);
+    if (commit && mon < g_nmon && idx < 0) ctlSetNote(mon, t);
+    else if (commit && mon < g_nmon && timeParse(t, &time)) ctlSetTime(mon, idx, time);
     else if (P.hwnd) { panelRender(); panelPresent(P.curAlpha, P.curDy); }
     if (refocus && P.hwnd) SetForegroundWindow(P.hwnd);
+}
+
+// Turns the wheel to the time in the field, the short way round.
+static void pickFollow()
+{
+    int t = editedTime();
+    if (t >= 0) {
+        int d = (t + PICK_STEP / 2) / PICK_STEP - P.pickTo;
+        P.pickTo += ((d % PICK_N) + PICK_N + PICK_N / 2) % PICK_N - PICK_N / 2;
+    }
+    if (P.anim) SetTimer(P.hwnd, 4, 15, NULL);
+    else P.pickPos = (float)P.pickTo;
+    panelRender();
+    panelPresent(P.curAlpha, P.curDy);
+}
+
+static void pickStep(int n)
+{
+    int t = editedTime();
+    if (t < 0) t = P.pickTo * PICK_STEP;
+    else if (n < 0) t += PICK_STEP - 1;
+    t = (t / PICK_STEP + n) * PICK_STEP;
+    wchar_t s[8];
+    timeText((t % 1440 + 1440) % 1440, s);
+    SetWindowTextW(P.edit, s);
+    SendMessageW(P.edit, EM_SETSEL, 0, -1);
+    pickFollow();
 }
 
 static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_KEYDOWN && w == VK_RETURN) { if (P.hwnd) PostMessageW(P.hwnd, WM_ENDEDIT, 1, 0); return 0; }
     if (m == WM_KEYDOWN && w == VK_ESCAPE) { if (P.hwnd) PostMessageW(P.hwnd, WM_ENDEDIT, 0, 0); return 0; }
-    if (m == WM_CHAR && (w == VK_RETURN || w == VK_ESCAPE)) return 0;
+    if (m == WM_KEYDOWN && (w == VK_UP || w == VK_DOWN) && P.editIdx >= 0) { pickStep(w == VK_UP ? -1 : 1); return 0; }
+    if (m == WM_MOUSEWHEEL && P.hwnd) return SendMessageW(P.hwnd, m, w, l);
+    if (m == WM_KEYDOWN && w == VK_TAB && P.editIdx >= 0) {
+        PostMessageW(P.hwnd, WM_NEXTTIME, (P.editIdx + (GetKeyState(VK_SHIFT) < 0 ? 5 : 1)) % 6, P.editMon);
+        return 0;
+    }
+    if (m == WM_CHAR && (w == VK_RETURN || w == VK_ESCAPE || w == VK_TAB)) return 0;
     if (m == WM_KILLFOCUS) {
         LRESULT r = CallWindowProcW(P.oldEdit, h, m, w, l);
-        if (P.hwnd) PostMessageW(P.hwnd, WM_ENDEDIT, 1, 1);
+        if (P.hwnd) PostMessageW(P.hwnd, WM_ENDEDIT, 1, (LPARAM)h);
         return r;
     }
-    return CallWindowProcW(P.oldEdit, h, m, w, l);
+    LRESULT r = CallWindowProcW(P.oldEdit, h, m, w, l);
+    if ((m == WM_CHAR || m == WM_PASTE) && P.editIdx >= 0 && h == P.edit) pickFollow();
+    return r;
 }
 
-static void beginEdit(int mi, float nx, float ny, float nw, float nh)
+// idx is the time edited (start and end per profile), or -1 for the note.
+static void beginEdit(int mi, int idx, float nx, float ny, float nw, float nh)
 {
     if (P.edit) endEdit(true, false);
     if (!P.hwnd) return;
@@ -685,16 +902,82 @@ static void beginEdit(int mi, float nx, float ny, float nw, float nh)
     int pw = (int)(nw * P.s);
     int py = wr.top + (int)((ny + nh / 2) * P.s) - h / 2;
     wchar_t cur[128];
-    lstrcpynW(cur, ctlGet(mi)->note, 128);
+    if (idx < 0) lstrcpynW(cur, ctlGet(mi)->note, 128);
+    else timeText(ctlGet(mi)->times[idx], cur);
     P.editMon = mi;
-    P.edit = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"EDIT", cur, WS_POPUP | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT,
+    P.editIdx = idx;
+    if (idx >= 0) {
+        // An empty field starts the wheel at the profile's other time, or now.
+        const int* times = ctlGet(mi)->times;
+        int t = times[idx] >= 0 ? times[idx] : times[idx ^ 1] >= 0 ? times[idx ^ 1] : scheduleNow() % 1440;
+        P.pickTo = (t + PICK_STEP / 2) / PICK_STEP;
+        P.pickPos = (float)P.pickTo;
+        P.pickStart = GetTickCount();
+        P.wheel = 0;
+    }
+    P.edit = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"EDIT", cur, WS_POPUP | WS_VISIBLE | ES_AUTOHSCROLL | (idx < 0 ? ES_LEFT : ES_CENTER),
         px, py, pw, h, P.hwnd, NULL, g_inst, NULL);
     if (!P.edit) return;
     SendMessageW(P.edit, WM_SETFONT, (WPARAM)P.editFont, TRUE);
-    SendMessageW(P.edit, EM_SETLIMITTEXT, 40, 0);
+    SendMessageW(P.edit, EM_SETLIMITTEXT, idx < 0 ? 40 : 5, 0);
     P.oldEdit = (WNDPROC)SetWindowLongPtrW(P.edit, GWLP_WNDPROC, (LONG_PTR)editProc);
     SetFocus(P.edit);
     SendMessageW(P.edit, EM_SETSEL, 0, -1);
+    if (idx >= 0 && P.anim) SetTimer(P.hwnd, 4, 15, NULL);
+    panelRender();
+    panelPresent(P.curAlpha, P.curDy);
+}
+
+// A picked start leads on to the end if that is still empty.
+static void pickTime(int t)
+{
+    int mon = P.editMon, idx = P.editIdx;
+    endEdit(false, true);
+    ctlSetTime(mon, idx, t);
+    if (idx % 2 == 0 && ctlGet(mon)->times[idx + 1] < 0) PostMessageW(P.hwnd, WM_NEXTTIME, idx + 1, mon);
+}
+
+static void pickAnim()
+{
+    float d = P.pickTo - P.pickPos;
+    bool still = d < 0.01f && d > -0.01f;
+    P.pickPos = still ? (float)P.pickTo : P.pickPos + d * 0.3f;
+    if (still && GetTickCount() - P.pickStart > 150) KillTimer(P.hwnd, 4);
+    panelRender();
+    panelPresent(P.curAlpha, P.curDy);
+}
+
+static void editTime(const Hit& h)
+{
+    beginEdit(h.s.mon, h.s.idx, h.x + 6, h.y, h.w - 12, h.h);
+}
+
+static void toggleFold(int mi)
+{
+    if (P.edit) endEdit(true, false);
+    CardState& c = P.card[mi];
+    c.open = !c.open;
+    c.from = c.fold;
+    c.start = GetTickCount();
+    if (P.anim) SetTimer(P.hwnd, 2, 15, NULL);
+    else c.fold = c.open ? 1.0f : 0.0f;
+    panelRender();
+    panelPresent(P.curAlpha, P.curDy);
+}
+
+static void foldStep()
+{
+    bool busy = false;
+    for (int i = 0; i < g_nmon; i++) {
+        CardState& c = P.card[i];
+        float to = c.open ? 1.0f : 0.0f;
+        if (c.fold == to) continue;
+        float t = (GetTickCount() - c.start) / (float)FOLD_MS;
+        float e = 1.0f - t;
+        c.fold = t >= 1.0f ? to : to + (c.from - to) * e * e * e;
+        if (t < 1.0f) busy = true;
+    }
+    if (!busy) KillTimer(P.hwnd, 2);
     panelRender();
     panelPresent(P.curAlpha, P.curDy);
 }
@@ -712,15 +995,22 @@ static void fire(const Sel& s)
     case K_QUIT: PostMessageW(g_main, WM_CLOSE, 0, 0); break;
     case K_RESET: ctlResetAll(); break;
     case K_UNLOCK: rangeUnlock(); break;
+    case K_CLOCK: toggleFold(s.mon); break;
+    case K_SCHED: ctlToggleSchedule(s.mon); break;
+    case K_COPY:
+        P.copied = s.mon;
+        SetTimer(P.hwnd, 3, 1400, NULL);
+        ctlCopySchedule(s.mon);
+        break;
     case K_SAVE:
-        P.save[s.mon] = !P.save[s.mon];
+        P.card[s.mon].save = !P.card[s.mon].save;
         panelRender();
         panelPresent(P.curAlpha, P.curDy);
         break;
     case K_TILE:
     case K_FILTER:
-        if (P.save[s.mon]) {
-            P.save[s.mon] = false;
+        if (P.card[s.mon].save) {
+            P.card[s.mon].save = false;
             if (s.kind == K_TILE) ctlSavePreset(s.mon, s.idx);
             else ctlSaveFilter(s.mon);
         } else {
@@ -749,9 +1039,18 @@ static LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         return 0;
     case WM_ENDEDIT:
-        if (!P.edit) return 0;
+        // A field that lost focus names itself, the next one may already be open.
+        if (!P.edit || (l && (HWND)l != P.edit)) return 0;
         endEdit(w != 0, l == 0);
-        if (l == 1 && GetForegroundWindow() != P.hwnd) PostMessageW(P.hwnd, WM_CHECKACTIVE, 0, 0);
+        if (l && GetForegroundWindow() != P.hwnd) PostMessageW(P.hwnd, WM_CHECKACTIVE, 0, 0);
+        return 0;
+    case WM_NEXTTIME:
+        for (int i = 0; i < nhits; i++) {
+            Hit t = hits[i];
+            if (t.s.kind != K_TIME || t.s.mon != (int)l || t.s.idx != (int)w) continue;
+            editTime(t);
+            break;
+        }
         return 0;
     case WM_CHECKACTIVE:
         if (GetForegroundWindow() != P.hwnd && !P.edit) uiClosePanel();
@@ -776,7 +1075,22 @@ static LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 panelPresent((int)(255 * a), (int)(10.0f * P.s * (1.0f - e)));
             }
         }
+        else if (w == 2) foldStep();
+        else if (w == 4) pickAnim();
+        else if (w == 3) {
+            KillTimer(h, 3);
+            P.copied = -1;
+            redraw();
+        }
         return 0;
+    case WM_MOUSEWHEEL: {
+        if (!P.edit || P.editIdx < 0) return 0;
+        P.wheel += GET_WHEEL_DELTA_WPARAM(w);
+        int n = P.wheel / WHEEL_DELTA;
+        P.wheel -= n * WHEEL_DELTA;
+        if (n) pickStep(-n);
+        return 0;
+    }
     case WM_MOUSEMOVE: {
         if (!P.tracking) {
             TRACKMOUSEEVENT te = { sizeof(te), TME_LEAVE, h, 0 };
@@ -820,7 +1134,15 @@ static LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l)
             return 0;
         }
         if (hit.s.kind == K_NOTE) {
-            beginEdit(hit.s.mon, hit.x, hit.y, hit.w, hit.h);
+            beginEdit(hit.s.mon, -1, hit.x, hit.y, hit.w, hit.h);
+            return 0;
+        }
+        if (hit.s.kind == K_PICK) {
+            pickTime(hit.s.idx);
+            return 0;
+        }
+        if (hit.s.kind == K_TIME) {
+            editTime(hit);
             return 0;
         }
         SetCapture(h);
@@ -840,10 +1162,10 @@ static LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l)
             P.move = false;
             ReleaseCapture();
             if (to != from) {
-                bool sv = P.save[from];
+                CardState sv = P.card[from];
                 int d = to > from ? 1 : -1;
-                for (int k = from; k != to; k += d) P.save[k] = P.save[k + d];
-                P.save[to] = sv;
+                for (int k = from; k != to; k += d) P.card[k] = P.card[k + d];
+                P.card[to] = sv;
                 P.hover.kind = K_NONE;
                 ctlMoveMonitor(from, to);
             } else redraw();
@@ -870,7 +1192,7 @@ static LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l)
             ScreenToClient(h, &pt);
             int i = hitAt(pt.x / P.s, pt.y / P.s);
             LPCWSTR c = IDC_ARROW;
-            if (i >= 0) c = hits[i].s.kind == K_NOTE ? IDC_IBEAM : hits[i].s.kind == K_GRIP ? IDC_SIZENS : IDC_HAND;
+            if (i >= 0) c = (hits[i].s.kind == K_NOTE || hits[i].s.kind == K_TIME) ? IDC_IBEAM : hits[i].s.kind == K_GRIP ? IDC_SIZENS : IDC_HAND;
             if (P.move) c = IDC_SIZENS;
             SetCursor(LoadCursorW(NULL, c));
             return TRUE;
